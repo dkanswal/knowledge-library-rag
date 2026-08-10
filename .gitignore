@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.pyc
+
+# Environment variables
+.env
+.venv/
+venv/
+
+# Chroma Vector Database
+chroma_db/
+
+# VS Code
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
