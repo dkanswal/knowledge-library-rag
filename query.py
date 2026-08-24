@@ -1,9 +1,15 @@
+import os
+from datetime import datetime
+from contextlib import redirect_stdout
 from dotenv import load_dotenv
 import os
+import json
+import re
 import chromadb
 
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from difflib import SequenceMatcher
+from questions import questions
 
 load_dotenv()
 
@@ -12,8 +18,33 @@ api_key = os.getenv("OPENAI_API_KEY")
 if not api_key:
     raise ValueError("OPENAI_API_KEY not found.")
 
+# ============================================================
+# Evaluation Output Logger
+# ============================================================
 
+def create_evaluation_log():
+    """
+    Create a timestamped evaluation log file.
+
+    The file stores the complete output of the questionnaire run.
+    """
+
+    log_dir = "evaluation_results"
+    os.makedirs(log_dir, exist_ok=True)
+
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+
+    log_path = os.path.join(
+        log_dir,
+        f"{timestamp}.txt"
+    )
+
+    return log_path
+
+# ============================================================
 # 1. Connect to existing ChromaDB
+# ============================================================
+
 client = chromadb.PersistentClient(
     path="./chroma_db"
 )
@@ -23,11 +54,19 @@ collection = client.get_collection(
 )
 
 
+# ============================================================
 # 2. Create embedding model
+# ============================================================
+
 embeddings_model = OpenAIEmbeddings(
     model="text-embedding-3-small",
     api_key=api_key
 )
+
+
+# ============================================================
+# 3. Create LLM
+# ============================================================
 
 llm = ChatOpenAI(
     model="gpt-4.1-mini",
@@ -36,10 +75,221 @@ llm = ChatOpenAI(
 )
 
 
-def ask_question(question):
-    question_vector = embeddings_model.embed_query(question)
+# ============================================================
+# 4. Evidence Selection
+# ============================================================
 
-    # 5. Search ChromaDB
+def select_relevant_evidence(question, book_name, chunks):
+
+    candidate_evidence = []
+
+    for i, chunk in enumerate(chunks):
+
+        text = chunk["document"].strip()
+
+        # Keep selector input reasonably small
+        excerpt = text[:800]
+
+        candidate_evidence.append(
+            f"""
+[CHUNK_ID: {i}]
+Page: {chunk["metadata"].get("page_label", "Unknown")}
+Distance: {chunk["distance"]:.3f}
+
+{excerpt}
+"""
+        )
+
+    evidence_text = "\n".join(candidate_evidence)
+
+    prompt = f"""
+You are an evidence selection system for a personal knowledge library.
+
+Your job is NOT to answer the user's question.
+
+Your job is to identify which retrieved chunks contain useful
+evidence for answering the question.
+
+QUESTION:
+{question}
+
+BOOK:
+{book_name}
+
+CANDIDATE CHUNKS:
+{evidence_text}
+
+Instructions:
+
+1. Select every chunk that contains meaningful evidence relevant
+   to the question.
+2. Do not select a chunk merely because it contains a related word.
+3. A chunk can be selected even if it provides only partial evidence.
+4. Do not limit the number of selected chunks.
+5. It is acceptable to select zero chunks if none contain useful evidence.
+6. Prefer actual explanatory evidence over introductions, tables of
+   contents, metadata, or incidental mentions.
+
+Return ONLY valid JSON in this format:
+
+{{
+    "keep": [0, 2, 5],
+    "reason": "Brief explanation of why these chunks contain useful evidence."
+}}
+"""
+
+    response = llm.invoke(prompt)
+
+    return response.content
+
+
+# ============================================================
+# 5. Parse Evidence Selection
+# ============================================================
+
+def parse_evidence_selection(raw_selection):
+    """
+    Convert the LLM's JSON response into a Python dictionary.
+
+    Expected format:
+
+    {
+        "keep": [0, 2, 5],
+        "reason": "..."
+    }
+    """
+
+    if not raw_selection:
+        return {
+            "keep": [],
+            "reason": ""
+        }
+
+    cleaned = raw_selection.strip()
+
+    # Handle markdown JSON code fences such as:
+    #
+    # ```json
+    # {"keep": [0, 1]}
+    # ```
+
+    if cleaned.startswith("```"):
+
+        cleaned = re.sub(
+            r"^```(?:json)?\s*",
+            "",
+            cleaned
+        )
+
+        cleaned = re.sub(
+            r"\s*```$",
+            "",
+            cleaned
+        )
+
+    try:
+
+        selection = json.loads(cleaned)
+
+    except json.JSONDecodeError as exc:
+
+        print(
+            f"WARNING: Could not parse evidence selection JSON: {exc}"
+        )
+
+        return {
+            "keep": [],
+            "reason": "Invalid selector JSON"
+        }
+
+    keep = selection.get("keep", [])
+
+    if not isinstance(keep, list):
+
+        print(
+            "WARNING: Evidence selector returned "
+            "a non-list 'keep' value."
+        )
+
+        keep = []
+
+    return {
+        "keep": keep,
+        "reason": selection.get("reason", "")
+    }
+
+
+# ============================================================
+# 6. Recover Full Selected Chunks
+# ============================================================
+
+def recover_selected_chunks(chunks, selected_ids):
+    """
+    Map selected chunk indexes back to the original complete
+    chunk dictionaries already stored in memory.
+
+    We intentionally do NOT query ChromaDB again.
+
+    Each returned chunk retains:
+
+    - document
+    - metadata
+    - distance
+    """
+
+    selected_chunks = []
+
+    for chunk_id in selected_ids:
+
+        # Ignore malformed IDs
+        if not isinstance(chunk_id, int):
+
+            print(
+                f"WARNING: Ignoring non-integer chunk ID: {chunk_id}"
+            )
+
+            continue
+
+        # Ignore IDs that don't exist
+        if chunk_id < 0 or chunk_id >= len(chunks):
+
+            print(
+                f"WARNING: Ignoring invalid chunk ID {chunk_id} "
+                f"(available IDs: 0-{len(chunks) - 1})"
+            )
+
+            continue
+
+        # Recover the original complete chunk dictionary
+        selected_chunks.append(
+            chunks[chunk_id]
+        )
+
+    return selected_chunks
+
+
+# ============================================================
+# 7. Main Query Function
+# ============================================================
+
+def ask_question(test):
+
+    question = test["question"]
+    category = test["category"]
+    expected_books = test["expected_books"]
+
+    # --------------------------------------------------------
+    # Create query embedding
+    # --------------------------------------------------------
+
+    question_vector = embeddings_model.embed_query(
+        question
+    )
+
+    # --------------------------------------------------------
+    # Search ChromaDB
+    # --------------------------------------------------------
+
     results = collection.query(
         query_embeddings=[question_vector],
         n_results=20
@@ -49,50 +299,78 @@ def ask_question(question):
 
     RELEVANCE_THRESHOLD = 1.20
 
-    print(f"Best distance: {best_distance:.3f}")
+    print(
+        f"Best distance: {best_distance:.3f}"
+    )
 
     if best_distance > RELEVANCE_THRESHOLD:
+
         print(
             f"No sufficiently relevant information found "
             f"(best distance = {best_distance:.3f})"
         )
+
         return
 
+    # --------------------------------------------------------
+    # Build retrieved chunk dictionaries
+    # --------------------------------------------------------
+
     retrieved_chunks = []
-    
-        # 6. Display retrieved chunks
-    for i, document in enumerate(results["documents"][0]):
+
+    for i, document in enumerate(
+        results["documents"][0]
+    ):
 
         retrieved_chunks.append(
             {
                 "document": document,
                 "metadata": results["metadatas"][0][i],
                 "distance": results["distances"][0][i]
-            })
+            }
+        )
 
-    print(f"Retrieved {len(retrieved_chunks)} chunks.")
-        
+    print(
+        f"Retrieved {len(retrieved_chunks)} chunks."
+    )
+
+    # --------------------------------------------------------
+    # Quality filtering
+    # --------------------------------------------------------
+
     quality_chunks = []
 
     for chunk in retrieved_chunks:
+
         text = chunk["document"].strip()
+
         if len(text) == 0:
-          continue
+            continue
 
         if len(text) < 150:
-          continue
+            continue
 
         if len(text.splitlines()) <= 3:
-          continue
+            continue
 
-        quality_chunks.append(chunk)        
+        quality_chunks.append(chunk)
 
     if not quality_chunks:
-        print("No useful chunks remained after quality filtering.")
+
+        print(
+            "No useful chunks remained after quality filtering."
+        )
+
         return
-   
-    filtered_chunks = [quality_chunks[0]]
-    
+
+    # --------------------------------------------------------
+    # Duplicate filtering
+    # --------------------------------------------------------
+
+    filtered_chunks = [
+        quality_chunks[0]
+    ]
+
     for chunk in quality_chunks[1:]:
 
         is_duplicate = False
@@ -106,201 +384,417 @@ def ask_question(question):
             ).ratio()
 
             if similarity >= 0.80:
+
                 print(
                     f"Duplicate removed "
                     f"({similarity:.2f})"
                 )
+
                 is_duplicate = True
+
                 break
 
         if not is_duplicate:
-            filtered_chunks.append(chunk)
 
-    MAX_CONTEXT_CHUNKS = 5
+            filtered_chunks.append(
+                chunk
+            )
 
-    
+    # --------------------------------------------------------
+    # Sort by retrieval distance
+    # --------------------------------------------------------
+
     filtered_chunks.sort(
         key=lambda chunk: chunk["distance"]
     )
 
-    filtered_chunks = filtered_chunks[:MAX_CONTEXT_CHUNKS]
+    # --------------------------------------------------------
+    # Group evidence by book
+    # --------------------------------------------------------
+
+    book_evidence = {}
+
+    for chunk in filtered_chunks:
+
+        book_name = chunk["metadata"].get(
+            "source"
+        )
+
+        if book_name not in book_evidence:
+
+            book_evidence[book_name] = []
+
+        book_evidence[book_name].append(
+            chunk
+        )
+
+    # ========================================================
+    # EVIDENCE SELECTION TEST
+    # ========================================================
+
+    print("\n" + "=" * 80)
+    print("EVIDENCE SELECTION TEST")
+    print("=" * 80)
+
+    # This will contain the FULL chunk dictionaries selected
+    # by the evidence-selection LLM.
+
+    selected_book_evidence = {}
+
+    for book_name, chunks in book_evidence.items():
+
+        print(
+            f"\nBOOK: {book_name}"
+        )
+
+        # ----------------------------------------------------
+        # Ask LLM which chunk IDs are useful
+        # ----------------------------------------------------
+
+        raw_selection = select_relevant_evidence(
+            question,
+            book_name,
+            chunks
+        )
+
+        print("\nRAW SELECTION:")
+        print(raw_selection)
+
+        # ----------------------------------------------------
+        # Parse LLM JSON
+        # ----------------------------------------------------
+
+        parsed_selection = parse_evidence_selection(
+            raw_selection
+        )
+
+        selected_ids = parsed_selection["keep"]
+
+        # ----------------------------------------------------
+        # Recover FULL chunks
+        # ----------------------------------------------------
+
+        selected_chunks = recover_selected_chunks(
+            chunks,
+            selected_ids
+        )
+
+        selected_book_evidence[book_name] = (
+            selected_chunks
+        )
+
+        # ----------------------------------------------------
+        # Display selection result
+        # ----------------------------------------------------
+
+        print(
+            f"\nSelected chunk IDs: {selected_ids}"
+        )
+
+        print(
+            f"Selected full chunks: "
+            f"{len(selected_chunks)}"
+        )
+
+        for chunk in selected_chunks:
+
+            print(
+                f"  Page: "
+                f"{chunk['metadata'].get('page_label', 'Unknown')} "
+                f"| Distance: "
+                f"{chunk['distance']:.3f}"
+            )
+
+    # ========================================================
+    # DISPLAY FULL SELECTED EVIDENCE
+    # ========================================================
+
+    print("\n" + "=" * 80)
+    print("FULL SELECTED EVIDENCE")
+    print("=" * 80)
+
+    for book_name, chunks in selected_book_evidence.items():
+
+        print(
+            f"\nBOOK: {book_name}"
+        )
+
+        if not chunks:
+
+            print(
+                "No evidence selected."
+            )
+
+            continue
+
+        for i, chunk in enumerate(
+            chunks,
+            start=1
+        ):
+
+            print(
+                "\n" + "-" * 60
+            )
+
+            print(
+                f"SELECTED CHUNK {i}"
+            )
+
+            print(
+                f"Page: "
+                f"{chunk['metadata'].get('page_label', 'Unknown')} "
+                f"| Distance: "
+                f"{chunk['distance']:.3f}"
+            )
+
+            print(
+                "-" * 60
+            )
+
+            print(
+                chunk["document"]
+            )
+
+
+    # ========================================================
+    # BUILD FINAL CONTEXT
+    # ========================================================
+
+    final_context = build_final_context(
+        question,
+        selected_book_evidence
+    )
+
+    print("\n" + "=" * 80)
+    print("FINAL CONTEXT")
+    print("=" * 80)
+
+    print(final_context)
+
+    # ========================================================
+    # GENERATE FINAL ANSWER
+    # ========================================================
+
+    final_answer = generate_final_answer(
+        question,
+        final_context
+    )
+
+    print("\n" + "=" * 80)
+    print("FINAL ANSWER")
+    print("=" * 80)
+
+    print(final_answer)
+
+# ============================================================
+# 7. Build Final Context
+# ============================================================
+
+def build_final_context(question, selected_book_evidence):
+    """
+    Build the context that will eventually be provided to the
+    final synthesis LLM.
+
+    This function does NOT:
+    - select chunks
+    - filter chunks
+    - remove duplicates
+    - rank chunks
+
+    Evidence Selection has already made those decisions.
+
+    This function only organizes the selected full chunks into
+    a clear source-aware context.
+    """
 
     context_parts = []
 
-    for chunk in filtered_chunks:
-        
-        metadata = chunk["metadata"]
+    context_parts.append(
+        "QUESTION:\n"
+        f"{question}\n"
+    )
 
-        page = metadata.get("page_label", "Unknown")
-        source = metadata.get("source", "Unknown")
+    context_parts.append(
+        "\n"
+        + "=" * 80
+        + "\n"
+        + "SELECTED EVIDENCE\n"
+        + "=" * 80
+    )
+
+    for book_name, chunks in selected_book_evidence.items():
+
+        # Don't add books for which no evidence was selected.
+        if not chunks:
+            continue
 
         context_parts.append(
-            f"""
-            File: {source}
-            Page: {page}
-
-            {chunk["document"]}
-            """            
+            "\n"
+            + "=" * 80
+            + f"\nSOURCE: {book_name}\n"
+            + "=" * 80
         )
 
-    book_summary = {}
-    
-    overall_total_distance = 0
-    overall_chunk_count = 0
+        for index, chunk in enumerate(chunks, start=1):
 
-    for chunk in filtered_chunks:
-        
-        book_name = chunk["metadata"].get("source")
-        overall_total_distance += chunk["distance"]
-        overall_chunk_count += 1
+            metadata = chunk.get("metadata", {})
 
-        if book_name not in book_summary:
-            book_summary[book_name] = {
-            "count": 1,
-            "total_distance": chunk["distance"]
-        }
-        else:
-            book_summary[book_name]["count"] = book_summary[book_name]["count"] + 1 
-            book_summary[book_name]["total_distance"] = book_summary[book_name]["total_distance"] + chunk["distance"]
+            page = metadata.get(
+                "page_label",
+                "Unknown"
+            )
 
-    overall_average_distance = (
-        overall_total_distance / overall_chunk_count
-    )
-    print(f"Overall Average Distance : {overall_average_distance:.3f}")
+            context_parts.append(
+                f"\n--- EVIDENCE {index} ---\n"
+                f"PAGE: {page}\n"
+                f"DISTANCE: {chunk['distance']:.3f}\n\n"
+                f"{chunk['document']}\n"
+            )
 
-    for book_name, summary in book_summary.items():
-        summary["average_distance"] = (
-            summary["total_distance"] / summary["count"]
-        )
+    return "\n".join(context_parts)
 
-    primary_source = None
-    best_count = 0
-    best_average_distance = float("inf")
-    books_represented = []
+   
 
-    for book_name, summary in book_summary.items():
-        if summary["count"] > best_count :
-            best_count = summary["count"]
-            primary_source = book_name
-            best_average_distance = summary["average_distance"]
-        elif summary["count"] == best_count:
-            if best_average_distance > summary["average_distance"] :
-                primary_source = book_name
-                best_average_distance = summary["average_distance"]
+# ============================================================
+# 8. Final Answer Generation
+# ============================================================
 
+def generate_final_answer(question, final_context):
+    """
+    Generate the final answer using only the selected evidence
+    provided in final_context.
 
+    The final LLM:
+    - understands the user's question
+    - reviews all selected evidence
+    - determines what evidence is actually useful
+    - preserves different source perspectives
+    - explains agreements and disagreements
+    - produces a final synthesis
 
-    for book_name, summary in book_summary.items():
+    It must not invent information that is not supported by
+    the provided evidence.
+    """
 
-        books_represented.append(
-            f"- {book_name} ({summary['count']} chunks)"
-        )
+    prompt = f"""
+You are a research assistant for a personal knowledge library.
 
-    books_represented_text = "\n".join(books_represented)
-        
-    supporting_sources = []
-    for book_name in book_summary:
-        if book_name != primary_source:
-            supporting_sources.append(f"- {book_name}")
+Your job is to answer the user's question using the selected
+evidence from the user's books.
 
-    supporting_sources_text = "\n".join(supporting_sources)
+USER QUESTION:
+{question}
 
+SELECTED EVIDENCE:
+{final_context}
 
-    if overall_average_distance < 0.95 :
-        confidence_val = "HIGH"
-    elif 0.95 <= overall_average_distance < 1.10:
-        confidence_val = "MEDIUM"
-    else:
-        confidence_val = "LOW"
-        
+IMPORTANT INSTRUCTIONS:
 
-    # print(f"Retrieved : {len(retrieved_chunks)}")
-    # print(f"Quality   : {len(quality_chunks)}")
-    # print(f"Unique    : {len(filtered_chunks)}")
+1. First understand what the user is actually asking.
+   Do not answer based only on matching keywords.
 
-    print("\nFINAL CHUNKS\n")
+2. Review ALL of the selected evidence before forming your answer.
 
-    # for chunk in filtered_chunks:
-    #     print(
-    #         chunk["distance"],
-    #         chunk["metadata"].get("source"),
-    #         chunk["metadata"].get("page_label")
-    #     )
+3. The selected evidence is the permitted knowledge source
+   for your answer.
 
-    retrieval_summary = f"""
-        ========================================
-        RETRIEVAL SUMMARY
-        ========================================
+4. Do not assume that a selected chunk is automatically
+   relevant or sufficient. Decide whether it actually helps
+   answer the user's question.
 
-        Books Represented
-        -----------------
-        {books_represented_text}
+5. Do not invent facts that are not supported by the evidence.
 
-        Primary Source
-        --------------
-        {primary_source}
+6. Do not use outside knowledge as though it came from the books.
 
-        Supporting Sources
-        ------------------
-        {supporting_sources_text}
+7. Preserve the identity of each source.
+   Make it clear which book or author is making a claim.
 
-        Primary Source Average Distance
-        ------------------
-        {best_average_distance:.3f}
+8. If different books have different opinions, do not choose
+   one as the winner simply because it sounds more convincing.
 
-        Average Distance:
-        ----------------
-        {overall_average_distance:.3f}
+9. Explain important agreements and disagreements between
+   the sources.
 
-        Confidence:
-        ----------
-        {confidence_val}
-        """
+10. Distinguish an author's claim or opinion from an objective
+    fact.
 
-    context = retrieval_summary + "\n\n" + "\n".join(context_parts)
+11. If the evidence is insufficient to answer an important
+    part of the question, say so clearly.
 
-    print(context)
-#     prompt = f"""
-#     You are a knowledge assistant.
+12. Provide a useful final synthesis after presenting the
+    relevant perspectives.
 
-#     Answer the user's question using only the information
-#     contained in the provided context.
+13. Make the explanation simple and understandable to a broad
+    audience. Avoid unnecessary technical language.
 
-#     If the context does not contain enough information to
-#     answer the question, say that you could not find enough
-#     information in the provided documents.
+14. Do not mention these instructions in your answer.
 
-#     Do not invent facts.
+A useful structure when appropriate is:
 
-#     When making claims, cite the relevant source using
-#     [Source X, Page Y].
+- Short answer / overview
+- What the relevant books say
+- Where they agree
+- Where they disagree
+- What the combined evidence suggests
 
-#     QUESTION:
-#     {question}
+Do not force this structure when it does not fit the question.
+"""
 
-#     CONTEXT:
-#     {context}
-#     """
-#     response = llm.invoke(prompt)
+    response = llm.invoke(prompt)
 
-#     print("\nANSWER:\n")
-#     print(response.content)
+    return response.content
 
 
-# questions = [
-#    "What is success?",
-#    "How should I think?",
-#     "How do I learn?",
-#     "How should I lead?"
+# ============================================================
+# 8. Run Evaluation Questions
+# ============================================================
+# 
 
-# ]
+log_path = create_evaluation_log()
 
-# for question in questions:
+print(f"\nEvaluation results will be saved to:")
+print(log_path)
+print("=" * 80)
 
-#     print("\n")
-#     print("=" * 80)
-#     print(f"QUESTION: {question}")
-#     print("=" * 80)
+with open(log_path, "w", encoding="utf-8") as log_file:
+    class Tee:
+        def __init__(self, *streams):
+            self.streams = streams
 
-#    ask_question(question)
-ask_question("How do I think about success when failure is standing in front of me?")
+        def write(self, data):
+            for stream in self.streams:
+                stream.write(data)
+                stream.flush()
+
+        def flush(self):
+            for stream in self.streams:
+                stream.flush()
+
+    with redirect_stdout(Tee(__import__("sys").stdout, log_file)):
+        print("=" * 80)
+        print("RAG EVALUATION RUN")
+        print("=" * 80)
+        print(f"Timestamp: {datetime.now().isoformat()}")
+        print("=" * 80)
+
+        try:
+            for test in questions:
+                ask_question(test)
+
+        except Exception as e:
+            print("\n" + "=" * 80)
+            print("EVALUATION ERROR")
+            print("=" * 80)
+            print(type(e).__name__)
+            print(str(e))
+            raise
+
+        finally:
+            print("\n" + "=" * 80)
+            print("EVALUATION RUN FINISHED")
+            print("=" * 80)
+
+print("\n" + "=" * 80)
+print("EVALUATION COMPLETE")
+print("=" * 80)
+print(f"Full results saved to: {log_path}")
