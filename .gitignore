@@ -16,3 +16,6 @@ chroma_db/
 # OS
 .DS_Store
 Thumbs.dbdocs/
+
+#Code File and Folders
+docs/
